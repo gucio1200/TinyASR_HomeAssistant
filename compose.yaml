@@ -1,7 +1,7 @@
 services:
   tinyasr:
     build: .
-    image: wyoming-tinyasr:0.2.0
+    image: ghcr.io/gucio1200/wyoming-tinyasr:0.3.0
     container_name: wyoming-tinyasr
     init: true
     restart: unless-stopped
@@ -11,7 +11,7 @@ services:
       - "10300:10300"
     volumes:
       - ./phrases.txt:/phrases.txt:ro
-    command: ["--language", "pl", "--phrases", "/phrases.txt"]
+    command: ["--language", "pl,en", "--phrases", "/phrases.txt"]
     read_only: true
     cap_drop: [ALL]
     security_opt: ["no-new-privileges:true"]
