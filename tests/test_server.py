@@ -75,8 +75,9 @@ async def main():
         await c.write_event(Describe().event())
         info = Info.from_event(await asyncio.wait_for(c.read_event(), 5))
         asr = info.asr[0]
-        print("info:", asr.name, asr.version, asr.models[0].languages, "external VAD:", asr.requires_external_vad)
-        assert asr.installed and "pl" in asr.models[0].languages
+        languages = [language for model in asr.models for language in model.languages]
+        print("info:", asr.name, asr.version, languages, "external VAD:", asr.requires_external_vad)
+        assert asr.installed and "pl" in languages
         await c.write_event(Ping(text="x").event())
         assert Pong.from_event(await asyncio.wait_for(c.read_event(), 5)).text == "x"
 

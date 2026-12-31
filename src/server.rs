@@ -103,9 +103,9 @@ fn answer(req: Request, rec: &Recognizer, debug: bool) -> Result<Value, String> 
     if let Some(e) = req.error {
         return Err(e);
     }
-    let lang = rec.resolve(req.language.as_deref())?;
     let start = Instant::now();
-    let text = rec.transcribe(&req.pcm, &lang, &req.phrases)?;
+    let heard = rec.transcribe(&req.pcm, req.language.as_deref(), &req.phrases)?;
+    let (text, lang) = (heard.text, heard.language);
     let (secs, ms) = (req.pcm.len() as f32 / RATE as f32, start.elapsed().as_millis());
     if debug {
         eprintln!("{lang}: {secs:.1} s of audio in {ms} ms: {text:?}");
@@ -117,7 +117,17 @@ fn answer(req: Request, rec: &Recognizer, debug: bool) -> Result<Value, String> 
 
 fn info(rec: &Recognizer) -> Value {
     let by = json!({"name": "Dmitrii Karaush", "url": "https://github.com/dkaraush/tinyasr"});
-    let langs = rec.models.langs();
+    let model = |langs: Vec<&str>| {
+        json!({
+            "name": format!("tinyasr-{}", langs.join("-")),
+            "description": format!("TinyASR ({})", langs.join(", ")),
+            "attribution": by,
+            "installed": true,
+            "version": null,
+            "languages": langs,
+        })
+    };
+    let models: Vec<Value> = rec.bundles().map(model).collect();
     json!({
         "asr": [{
             "name": "tinyasr",
@@ -127,14 +137,7 @@ fn info(rec: &Recognizer) -> Value {
             "version": env!("CARGO_PKG_VERSION"),
             "requires_external_vad": true,
             "supports_transcript_streaming": false,
-            "models": [{
-                "name": format!("tinyasr-{}", langs.join("-")),
-                "description": format!("TinyASR ({})", langs.join(", ")),
-                "attribution": by,
-                "installed": true,
-                "version": null,
-                "languages": langs,
-            }],
+            "models": models,
         }],
         "tts": [], "handle": [], "intent": [], "wake": [], "mic": [], "snd": [],
         "satellite": null,

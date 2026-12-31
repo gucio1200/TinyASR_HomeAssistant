@@ -1,0 +1,226 @@
+diff --git a/src/context.rs b/src/context.rs
+index b207410..c63205d 100644
+--- a/src/context.rs
++++ b/src/context.rs
+@@ -53,7 +53,7 @@ impl ContextGraph {
+         let score = if score > 0.0 && score.is_finite() { score } else { DEFAULT_CONTEXT_SCORE };
+         let bpe = BpeEncoder::new(pieces, allowed_ids);
+         let mut seqs: Vec<Vec<u32>> = Vec::new();
+-        for &raw in phrases.iter().take(MAX_PHRASES * 2) {
++        for &raw in phrases {
+             let trimmed = raw.trim();
+             if trimmed.is_empty() {
+                 continue;
+diff --git a/src/file.rs b/src/file.rs
+index d761668..1c57f1c 100644
+--- a/src/file.rs
++++ b/src/file.rs
+@@ -46,6 +46,7 @@ pub struct Transcription<'m> {
+     pending: alloc::collections::VecDeque<Vec<Word>>, // multi-piece lookahead (~4 pieces) when tinypar is bound
+     ctx_graph: Option<crate::context::ContextGraph>, // context biasing
+     eof: bool,
++    score: f32,
+ }
+ 
+ impl<'m> Transcription<'m> {
+@@ -61,7 +62,7 @@ impl<'m> Transcription<'m> {
+             vad: VadState::new(), vad_in: false, vad_done: 0,
+             lang, beam: beam.max(1), open0: 0, ctx: 0, eou_tried_to: 0, ended: true, last_end: 0.0,
+             para: crate::tinypar::ParaState::new(), pending: alloc::collections::VecDeque::new(),
+-            ctx_graph: None, eof: false,
++            ctx_graph: None, eof: false, score: 0.0,
+         })
+     }
+ 
+@@ -86,6 +87,10 @@ impl<'m> Transcription<'m> {
+         self.ctx_graph = self.m.asr.build_context_phrases(self.lang, phrases, score);
+     }
+ 
++    pub fn set_context_graph(&mut self, graph: Option<crate::context::ContextGraph>) {
++        self.ctx_graph = graph;
++    }
++
+     /// Append a chunk of 16 kHz mono f32 samples. Ignored after [`Self::finish`].
+     pub fn push(&mut self, pcm: &[f32]) {
+         if self.audio_eof || pcm.is_empty() {
+@@ -189,6 +194,10 @@ impl<'m> Transcription<'m> {
+         self.m.code(self.lang)
+     }
+ 
++    pub fn score(&self) -> f32 {
++        self.score
++    }
++
+     /// Audio length fed so far (s).
+     pub fn duration(&self) -> f32 {
+         let padded = self.total_samples.div_ceil(FR as usize) * FR as usize;
+@@ -332,11 +341,11 @@ impl Transcription<'_> {
+             let last = !end && self.audio_eof && b >= n; // the audio ends inside the sentence
+             let a = self.open0.saturating_sub(self.ctx).max(self.base_frame);
+             let cg = self.ctx_graph.as_ref();
+-            let (tk, map) = match pre {
++            let ((tk, score), map) = match pre {
+                 Some((map, (enc, te))) => (self.m.asr.search(&enc, te, self.lang, self.beam, false, cg), map),
+                 None => {
+                     let (x, map) = compress(self.audio_slice(a, b), self.vf_slice(a, b), a as i64);
+-                    (self.m.asr.full(&x, self.lang, self.beam, false, cg), map)
++                    (self.m.asr.full_scored(&x, self.lang, self.beam, false, cg), map)
+                 }
+             };
+             let tk: Vec<Token> = if map.is_empty() {
+@@ -344,6 +353,7 @@ impl Transcription<'_> {
+             } else {
+                 tk.iter().map(|t| Token { frame: map[(t.frame as usize).min(map.len() - 1)] as u32, ..*t }).collect()
+             };
++            self.score += score;
+             // the left context's own words are dropped
+             let o0 = (self.open0 as i64 * FR) as f64 / SR as f64 - 0.02;
+             let mut ws: Vec<W> = words(&self.m.asr.pieces, &tk, 0.0).into_iter().filter(|w| w.t >= o0).collect();
+diff --git a/src/lib.rs b/src/lib.rs
+index 1928d30..be783a9 100644
+--- a/src/lib.rs
++++ b/src/lib.rs
+@@ -67,7 +67,7 @@ use alloc::boxed::Box;
+ use alloc::string::String;
+ use alloc::vec::Vec;
+ 
+-pub use context::DEFAULT_CONTEXT_SCORE;
++pub use context::{ContextGraph, DEFAULT_CONTEXT_SCORE};
+ pub use file::Transcription;
+ pub use session::Session;
+ pub use vad::{Vad, VadState};
+@@ -231,6 +231,10 @@ impl Models {
+         self.asr.langs.iter().map(|l| l.code.as_str()).collect()
+     }
+ 
++    pub fn context_graph(&self, lang: &str, phrases: &[&str]) -> Result<Option<context::ContextGraph>, String> {
++        Ok(self.asr.build_context_phrases(self.one_lang(lang)?, phrases, context::DEFAULT_CONTEXT_SCORE))
++    }
++
+     /// See [`one_lang`].
+     fn one_lang(&self, lang: &str) -> Result<usize, String> {
+         one_lang(&self.langs(), lang)
+diff --git a/src/model.rs b/src/model.rs
+index d9b2588..a123e1a 100644
+--- a/src/model.rs
++++ b/src/model.rs
+@@ -1308,11 +1308,20 @@ const TDT_MAX_SYM: usize = 5;
+ pub struct Hyp {
+     dec: Decoding,
+     logp: f32,
++    bias: f32,
+     toks: Vec<Token>,
+     pending: bool, // TDT beam: the last token is not yet in `dec` (advanced only if the hypothesis survives pruning)
+     ctx: u16,      // Aho-Corasick context biasing state (0 when unused)
+ }
+ 
++impl Hyp {
++    fn settle(&mut self, cg: &crate::context::ContextGraph) {
++        let refund = cg.finalize(self.ctx);
++        self.logp += refund;
++        self.bias += refund;
++    }
++}
++
+ struct DecConv2 {
+     k2: usize,
+     dw_w: Vec<f32>, // dec_dim x k2
+@@ -2189,6 +2198,7 @@ impl Model {
+                 hy.logp = score;
+                 if id != 0 {
+                     if let Some(cg) = ctx {
++                        hy.bias += cg.delta(hy.ctx, id);
+                         hy.ctx = cg.step(hy.ctx, id).0;
+                     }
+                     hy.toks.push(Token { id, frame: frame0 + i as u32, logp: lp });
+@@ -2217,7 +2227,7 @@ impl Model {
+         lang: usize,
+         beam: usize,
+         ctx: Option<&crate::context::ContextGraph>,
+-    ) -> Vec<Token> {
++    ) -> (Vec<Token>, f32) {
+         let ep = self.joiner.enc.apply(enc, t);
+         let mut ihc = IhCache::default();
+         let (out, ids) = &self.joiner.out[lang];
+@@ -2240,7 +2250,7 @@ impl Model {
+         let mut buckets: Vec<Vec<Hyp>> = (0..t).map(|_| Vec::new()).collect();
+         let mut done: Vec<Hyp> = Vec::new();
+         if t == 0 {
+-            return Vec::new();
++            return Default::default();
+         }
+         let mut lt: Vec<f32> = Vec::new();
+         let mut ld: Vec<f32> = Vec::new();
+@@ -2320,6 +2330,7 @@ impl Model {
+                         nh.logp = score;
+                         if id != 0 {
+                             if let Some(cg) = ctx {
++                                nh.bias += cg.delta(nh.ctx, id);
+                                 nh.ctx = cg.step(nh.ctx, id).0;
+                             }
+                             nh.toks.push(Token { id, frame: i as u32, logp: lt[k] });
+@@ -2347,18 +2358,18 @@ impl Model {
+         }
+         if let Some(cg) = ctx {
+             for h in &mut done {
+-                h.logp += cg.finalize(h.ctx);
++                h.settle(cg);
+             }
+         }
+         Model::best(&done)
+     }
+ 
+     fn start_beam(&self, lang: usize) -> Vec<Hyp> {
+-        vec![Hyp { dec: Decoding::new(self, lang), logp: 0.0, toks: Vec::new(), pending: false, ctx: 0 }]
++        vec![Hyp { dec: Decoding::new(self, lang), logp: 0.0, bias: 0.0, toks: Vec::new(), pending: false, ctx: 0 }]
+     }
+ 
+-    fn best(hyps: &[Hyp]) -> Vec<Token> {
+-        hyps.iter().max_by(|a, b| a.logp.total_cmp(&b.logp)).map(|h| h.toks.clone()).unwrap_or_default()
++    fn best(hyps: &[Hyp]) -> (Vec<Token>, f32) {
++        hyps.iter().max_by(|a, b| a.logp.total_cmp(&b.logp)).map(|h| (h.toks.clone(), h.logp - h.bias)).unwrap_or_default()
+     }
+ 
+     /// TDT greedy (tdt_decode.py): after a token or blank the frame pointer moves on by the predicted duration (a blank
+@@ -2408,9 +2419,13 @@ impl Model {
+     /// instead of spinning between them (live re-decodes on a phone: ~10% fewer cycles, words ~7 ms later). The same
+     /// results either way.
+     pub fn full(&self, audio: &[f32], lang: usize, beam: usize, serial_dec: bool, ctx: Option<&crate::context::ContextGraph>) -> Vec<Token> {
++        self.full_scored(audio, lang, beam, serial_dec, ctx).0
++    }
++
++    pub fn full_scored(&self, audio: &[f32], lang: usize, beam: usize, serial_dec: bool, ctx: Option<&crate::context::ContextGraph>) -> (Vec<Token>, f32) {
+         match self.encode_audio(audio, lang) {
+             Some((enc, te)) => self.search(&enc, te, lang, beam, serial_dec, ctx),
+-            None => Vec::new(),
++            None => Default::default(),
+         }
+     }
+ 
+@@ -2425,7 +2440,7 @@ impl Model {
+     }
+ 
+     /// The decoding of an encoder output (`te` frames): beam search, or greedy for `beam` 1.
+-    pub fn search(&self, enc: &[f32], te: usize, lang: usize, beam: usize, serial_dec: bool, ctx: Option<&crate::context::ContextGraph>) -> Vec<Token> {
++    pub fn search(&self, enc: &[f32], te: usize, lang: usize, beam: usize, serial_dec: bool, ctx: Option<&crate::context::ContextGraph>) -> (Vec<Token>, f32) {
+         let search = || {
+             if beam > 1 {
+                 if let Some(dur) = &self.dur {
+@@ -2435,13 +2450,15 @@ impl Model {
+                 self.beam_rnnt(enc, te, lang, &mut hyps, 0, beam, ctx);
+                 if let Some(cg) = ctx {
+                     for h in &mut hyps {
+-                        h.logp += cg.finalize(h.ctx);
++                        h.settle(cg);
+                     }
+                 }
+                 return Model::best(&hyps);
+             }
+             let mut dec = Decoding::new(self, lang);
+-            self.greedy(enc, te, lang, &mut dec, 0)
++            let toks = self.greedy(enc, te, lang, &mut dec, 0);
++            let score = toks.iter().map(|t| t.logp).sum();
++            (toks, score)
+         };
+         if serial_dec { crate::par::serial(search) } else { search() }
+     }

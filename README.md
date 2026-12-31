@@ -2,19 +2,25 @@
 
 ![TinyASR for Home Assistant: offline speech-to-text on CPU](docs/banner.png)
 
-Polish (also Czech and Slovak) speech-to-text for Home Assistant: [TinyASR](https://github.com/dkaraush/tinyasr)
+Polish and English speech-to-text for Home Assistant, both at once: [TinyASR](https://github.com/dkaraush/tinyasr)
 served over the [Wyoming](https://github.com/OHF-Voice/wyoming) protocol. CPU only.
+
+A fork of [jarekmor/TinyASR_HomeAssistant](https://github.com/jarekmor/TinyASR_HomeAssistant). What it adds:
+
+- **Several languages at once.** One assistant understands both "zgaś światło w kuchni" and "turn off the kitchen
+  light". Every command is recognised in each language and the best transcript wins.
+- **Names from Home Assistant.** Rooms, floors, devices and their aliases are favoured, so they are misheard less often,
+  also English names inside Polish sentences. New ones are picked up within five minutes.
+- **A ready image**, `ghcr.io/gucio1200/wyoming-tinyasr`, with the Polish and the English model inside.
 
 ## Run
 
-On a machine Home Assistant can reach (or the one it runs on), with Git and Docker Compose:
+On a machine Home Assistant can reach (or the one it runs on), with Docker:
 
-    git clone https://github.com/jarekmor/TinyASR_HomeAssistant.git
-    cd TinyASR_HomeAssistant
-    docker compose up -d --build
-    docker compose logs -f
+    docker run -d --name tinyasr --restart unless-stopped -p 10300:10300 \
+      ghcr.io/gucio1200/wyoming-tinyasr:0.3.0 --language pl,en
 
-The build downloads TinyASR and its Polish model from a fixed commit; afterwards the server works offline.
+Or with Docker Compose, from this repository's `compose.yaml`: `docker compose up -d`. The server works offline.
 
 In Home Assistant:
 
@@ -25,48 +31,42 @@ In Home Assistant:
 
 Wyoming has no password or encryption: don't expose port 10300 to the internet.
 
-To update, run `git pull` and `docker compose up -d --build` in the same folder. If you have changed `phrases.txt`
-or `compose.yaml`, `git stash` before and `git stash pop` after `git pull` keeps your changes.
+## Languages
 
-## Language
+`--language pl,en` lists the languages people speak to it, the main one first. The assistant's language in Home
+Assistant decides which one is favoured when two sound alike. Each extra language takes about as much CPU time as the
+first; they run side by side. With one language in the list the server works like the original.
 
-**Czech or Slovak:** the default model already has them. Choose the language in Home Assistant, under Settings → Voice
-assistants → your assistant. The server follows it.
+A language detector (`--detector`) and the recognizers' own scores choose between the transcripts.
 
-**Any other language** needs another model:
+The image has two models, so Czech, Slovak, Russian and Ukrainian work too. For other languages build your own:
 
-1. In `compose.yaml`, replace `build: .` with the model, and set the language in `command:`. For English:
+    docker build -t wyoming-tinyasr --build-arg MODELS="pl-cs-sk fr-de" .
 
-   ```yaml
-   services:
-     tinyasr:
-       build:
-         context: .
-         args:
-           MODEL: en-es-it-pt
-       # ...
-       command: ["--language", "en", "--phrases", "/phrases.txt"]
-   ```
-
-2. In `phrases.txt`, replace the Polish words with ones in your language, or remove them.
-3. Run `docker compose up -d --build`.
-4. In Home Assistant, reload the TinyASR entry under Wyoming Protocol, then choose the language in your assistant.
-
-| `MODEL` | languages |
+| `MODELS` | languages |
 |---|---|
-| `pl-cs-sk` (default) | Polish, Czech, Slovak |
+| `pl-cs-sk` | Polish, Czech, Slovak |
+| `en-ru-uk` | English, Russian, Ukrainian |
 | `en-es-it-pt` | English, Spanish, Italian, Portuguese |
 | `fr-de` | French, German |
-| `en-ru-uk` | English, Russian, Ukrainian |
 | `nl-sv-no-da-is-af` | Dutch, Swedish, Norwegian, Danish, Icelandic, Afrikaans |
 | `hu-fi-et` | Hungarian, Finnish, Estonian |
 | `lt-lv` | Lithuanian, Latvian |
 
-More are in [TinyASR's `models/`](https://github.com/dkaraush/tinyasr/tree/main/models); leave out `.tzf.gz`. One server
-runs one model: for languages from two models, run two servers on different ports. This project is tested mainly in
-Polish.
+More are in [TinyASR's `models/`](https://github.com/dkaraush/tinyasr/tree/main/models); leave out `.tzf.gz`.
+
+## Names from Home Assistant
+
+With `--hass http://ADDRESS:8123` and a long-lived access token in the `HASS_TOKEN` variable, the server reads the
+names of areas, floors and the entities exposed to Assist, with their aliases, and favours them in every language. The
+token must belong to an administrator, because only they may list the exposed entities. The connection is not
+encrypted: use it inside your own network.
+
+`--phrases` adds a file with your own words, one per line.
 
 ## Hardware
+
+About 200 MB of memory for the two languages.
 
 One image for every 64-bit Intel and AMD CPU: TinyASR checks the CPU when it starts and uses the fastest code it has
 for it (AVX-512, AVX2, AVX or SSSE3). There is nothing to choose when building. Very old CPUs without SSSE3 (AMD
@@ -77,27 +77,31 @@ TinyASR during the build.
 
 ## Settings
 
-In `command:` in `compose.yaml`; apply with `docker compose up -d`.
+After the image's name in `docker run`, or in `command:` in `compose.yaml`.
 
 | option | default | |
 |---|---|---|
-| `--language` | the model's first | used when the client names none |
-| `--threads` | 4 | CPU threads; at most the number of fast cores |
+| `--language` | the model's first | languages to listen for, the main one first: `pl,en` |
+| `--threads` | 4 | CPU threads, shared by the languages; at most the number of fast cores |
 | `--beam` | 4 | 1 is fastest, 4 most accurate |
 | `--phrases` | | file with names to favour (`phrases.txt`) |
+| `--hass` | | Home Assistant's address, to favour its names; token in `HASS_TOKEN` |
 | `--debug` | off | log what was said |
 
-Newer TinyASR: change `TINYASR_REV` in the `Dockerfile` (if the build then stops at `git apply`, the patch needs
+Newer TinyASR: change `TINYASR_REV` in the `Dockerfile` (if the build then stops at `git apply`, a patch needs
 updating).
 
 ## Development
 
-    # TinyASR at the commit the Dockerfile uses, with our patch
+    # TinyASR at the commit the Dockerfile uses, with our patches
     git clone --filter=blob:none --no-checkout https://github.com/dkaraush/tinyasr.git vendor/tinyasr
     git -C vendor/tinyasr sparse-checkout set src include
     git -C vendor/tinyasr checkout "$(sed -n 's/^ARG TINYASR_REV=//p' Dockerfile)"
-    git -C vendor/tinyasr apply ../../patches/sse.patch
+    git -C vendor/tinyasr apply ../../patches/score-and-names.patch ../../patches/sse.patch
     cargo test --release
+
+    # two short samples, against a running server
+    python3 tests/smoke.py 127.0.0.1 10300
 
     # end to end, against a running server
     python3 tests/fetch_audio.py testdata
@@ -109,4 +113,5 @@ updating).
 
 ## Licence
 
-GPL-3.0-or-later, as TinyASR and its models. Voice activity detection: Silero VAD (MIT).
+GPL-3.0-or-later, as the original project. TinyASR and its models: Apache-2.0. Voice activity detection: Silero VAD
+(MIT).
