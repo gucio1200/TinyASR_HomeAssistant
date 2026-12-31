@@ -1,0 +1,54 @@
+---
+name: Publish Image
+
+on:
+  push:
+    branches:
+      - main
+    tags:
+      - "*"
+  pull_request:
+
+permissions: {}
+
+jobs:
+  publish:
+    name: Publish Image
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+    env:
+      IMAGE: ghcr.io/${{ github.repository_owner }}/wyoming-tinyasr
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Build
+        run: |
+          VERSION="$(sed -n 's/^version = "\(.*\)"$/\1/p' Cargo.toml)"
+          docker build --tag "${IMAGE}:${VERSION}" \
+            --label "org.opencontainers.image.source=${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}" \
+            --label "org.opencontainers.image.version=${VERSION}" \
+            --label "org.opencontainers.image.licenses=GPL-3.0-or-later" .
+          echo "TAG=${IMAGE}:${VERSION}" >> "${GITHUB_ENV}"
+
+      - name: Test
+        run: |
+          docker run --detach --name tinyasr --read-only --cap-drop ALL --publish 127.0.0.1:10300:10300 \
+            "${TAG}" --language pl,en
+          python3 tests/smoke.py 127.0.0.1 10300 || { docker logs tinyasr; exit 1; }
+
+      - name: Publish New Version
+        if: github.event_name != 'pull_request'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          echo "${GH_TOKEN}" | docker login ghcr.io --username "${GITHUB_ACTOR}" --password-stdin
+          if docker manifest inspect "${TAG}" > /dev/null 2>&1; then
+            echo "${TAG} is already published"
+          else
+            docker push "${TAG}"
+          fi
